@@ -407,6 +407,7 @@ By @cwfitzgerald in [#8388](https://github.com/gfx-rs/wgpu/pull/8388).
 - Polyfill workgroup zero init in mesh and task shaders on AMD's proprietary driver, which fails with `VK_ERROR_INITIALIZATION_FAILED` when they use `OpVariable` initializers. By @apollo-2006 in [#10692](https://github.com/gfx-rs/wgpu/pull/10692).
 - Fix a fence data race between submitting and polling on devices without timeline semaphores. By @JasperDeSutter in [#10960](https://github.com/gfx-rs/wgpu/pull/10960).
 - Fix pass timestamp queries on Vulkan sometimes reporting a duration of almost zero for a render or compute pass, when the GPU was busy with other work. By @kikijiki in [#10837](https://github.com/gfx-rs/wgpu/pull/10837).
+- Work around a crash in the shader compiler of Qualcomm's proprietary driver for Adreno 5xx GPUs, such as on the Oculus Quest 1, when a function passes one of its matrix parameters on to another function. Such a parameter is now copied to a function variable on entry, and the copy is passed on. By @matthargett in [#TODO](https://github.com/gfx-rs/wgpu/pull/TODO).
 
 #### Metal
 
