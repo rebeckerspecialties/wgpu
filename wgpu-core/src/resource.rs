@@ -1003,13 +1003,6 @@ impl Buffer {
                         dst_offset: 0,
                         size,
                     });
-                    let transition_src = hal::BufferBarrier {
-                        buffer: staging_buffer.raw(),
-                        usage: hal::StateTransition {
-                            from: wgt::BufferUses::MAP_WRITE,
-                            to: wgt::BufferUses::COPY_SRC,
-                        },
-                    };
                     let transition_dst = hal::BufferBarrier::<dyn hal::DynBuffer> {
                         buffer: raw_buf,
                         usage: hal::StateTransition {
@@ -1020,7 +1013,7 @@ impl Buffer {
                     let mut pending_writes = queue.pending_writes.lock();
                     let encoder = pending_writes.activate();
                     unsafe {
-                        encoder.transition_buffers(&[transition_src, transition_dst]);
+                        encoder.transition_buffers(&[transition_dst]);
                         if self.size > 0 {
                             encoder.copy_buffer_to_buffer(
                                 staging_buffer.raw(),
