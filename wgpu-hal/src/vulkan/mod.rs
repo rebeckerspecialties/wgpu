@@ -1088,6 +1088,51 @@ struct FramebufferKey {
     extent: wgt::Extent3d,
 }
 
+#[derive(Debug)]
+struct CachedFramebuffer {
+    raw: vk::Framebuffer,
+    used: bool,
+}
+
+impl CachedFramebuffer {
+    const RETENTION_LIMIT: usize = 32;
+
+    fn retain_after_reset(&mut self, retained: &mut usize) -> bool {
+        if !core::mem::take(&mut self.used) || *retained >= Self::RETENTION_LIMIT {
+            return false;
+        }
+        *retained += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+mod framebuffer_cache_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_retention_and_expires_unused_attachments() {
+        let fresh = || CachedFramebuffer {
+            raw: vk::Framebuffer::null(),
+            used: true,
+        };
+        let mut entries: Vec<_> = (0..CachedFramebuffer::RETENTION_LIMIT + 1)
+            .map(|_| fresh())
+            .collect();
+        let mut retained = 0;
+        entries.retain_mut(|entry| entry.retain_after_reset(&mut retained));
+        assert_eq!(entries.len(), CachedFramebuffer::RETENTION_LIMIT);
+        entries[0].used = true;
+        entries.push(fresh());
+        retained = 0;
+        entries.retain_mut(|entry| entry.retain_after_reset(&mut retained));
+        assert_eq!(entries.len(), 2);
+        retained = 0;
+        entries.retain_mut(|entry| entry.retain_after_reset(&mut retained));
+        assert!(entries.is_empty());
+    }
+}
+
 impl FramebufferKey {
     fn push_view(&mut self, view: IdentifiedTextureView) {
         self.attachment_identities.push(view.identity);
@@ -1156,7 +1201,7 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    framebuffers: FastHashMap<FramebufferKey, CachedFramebuffer>,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1185,7 +1230,7 @@ impl Drop for CommandEncoder {
         }
 
         for (_, fb) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(fb, None) };
+            unsafe { self.device.raw.destroy_framebuffer(fb.raw, None) };
         }
 
         for (_, view) in self.temp_texture_views.drain() {
