@@ -171,27 +171,27 @@ noop = []
 # platform crates from being included in the build at a time, preventing users
 # from getting confused by seeing them in the list of crates.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu-core-deps-apple = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", optional = true }
+wgpu-core-deps-apple = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "emscripten")'.dependencies]
-wgpu-core-deps-emscripten = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", optional = true }
+wgpu-core-deps-emscripten = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", not(target_os = "emscripten")))'.dependencies]
-wgpu-core-deps-wasm = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", optional = true }
+wgpu-core-deps-wasm = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
-wgpu-core-deps-linux-android-bsd = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", optional = true }
+wgpu-core-deps-linux-android-bsd = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-wgpu-core-deps-windows = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", optional = true }
+wgpu-core-deps-windows = { workspace = true, optional = true }
 
 [dependencies]
 naga.workspace = true
 naga-types.workspace = true
-wgpu-naga-bridge = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163" }
+wgpu-naga-bridge = { workspace = true }
 wgpu-hal = { workspace = true, default-features = true }
-wgpu-sync = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", default-features = false }
-wgpu-types = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", default-features = false }
+wgpu-sync = { workspace = true, default-features = false }
+wgpu-types = { workspace = true, default-features = false }
 
 arrayvec.workspace = true
 bit-vec.workspace = true

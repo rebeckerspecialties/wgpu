@@ -216,10 +216,10 @@ required-features = ["gles"]
 
 [dependencies]
 naga.workspace = true
-wgpu-naga-bridge = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163" }
+wgpu-naga-bridge = { workspace = true }
 naga-types = { workspace = true }
-wgpu-sync = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", default-features = false }
-wgpu-types = { git = "https://github.com/gfx-rs/wgpu.git", rev = "60cef2be828e03ba54e2e1598001b4625c0c2163", default-features = false }
+wgpu-sync = { workspace = true, default-features = false }
+wgpu-types = { workspace = true, default-features = false }
 
 # Dependencies in the lib and empty backend
 bitflags.workspace = true
