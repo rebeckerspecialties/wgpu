@@ -461,8 +461,22 @@ bitflags::bitflags!(
         /// As such, we need to make sure all calls to vkCmdFillBuffer are aligned to 16 bytes
         /// if they cover a range of 4096 bytes or more.
         const FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16 = 0x4;
+        /// Adreno 5xx drivers mishandle draws with an empty set before a used set.
+        const NONEMPTY_DESCRIPTOR_SET_LAYOUT = 0x8;
     }
 );
+
+impl Workarounds {
+    fn empty_set_placeholder(self) -> Option<vk::DescriptorSetLayoutBinding<'static>> {
+        self.contains(Self::NONEMPTY_DESCRIPTOR_SET_LAYOUT)
+            .then(|| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+            })
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct AttachmentKey {
