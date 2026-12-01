@@ -207,9 +207,9 @@ required-features = ["gles"]
 
 [dependencies]
 naga.workspace = true
-wgpu-naga-bridge = { git = "https://github.com/gfx-rs/wgpu.git", rev = "40f4a34ebaf56f9a046231f54125ad046239d3f3" }
+wgpu-naga-bridge = { path = "../wgpu-naga-bridge" }
 naga-types = { workspace = true }
-wgpu-types = { git = "https://github.com/gfx-rs/wgpu.git", rev = "40f4a34ebaf56f9a046231f54125ad046239d3f3", default-features = false }
+wgpu-types.workspace = true
 
 # Dependencies in the lib and empty backend
 bitflags.workspace = true
