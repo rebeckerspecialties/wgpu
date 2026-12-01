@@ -1,4 +1,5 @@
 [package]
+workspace = ".."
 name = "naga"
 version.workspace = true
 authors.workspace = true
