@@ -66,7 +66,7 @@ use memory::{MemoryAllocators, MemoryPool};
 
 use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
-const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
+const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 2;
 
 #[derive(Clone, Debug)]
 pub struct Api;
@@ -178,6 +178,7 @@ pub struct InstanceShared {
     extensions: Vec<&'static CStr>,
     flags: wgt::InstanceFlags,
     memory_budget_thresholds: wgt::MemoryBudgetThresholds,
+    command_pool_trim_window: NonZeroU32,
     debug_utils: Option<DebugUtils>,
     get_physical_device_properties: Option<khr::get_physical_device_properties2::Instance>,
     entry: ash::Entry,
@@ -214,6 +215,7 @@ impl fmt::Debug for InstanceShared {
             extensions,
             flags,
             memory_budget_thresholds,
+            command_pool_trim_window,
             debug_utils: _,
             get_physical_device_properties: _,
             entry: _,
@@ -229,6 +231,7 @@ impl fmt::Debug for InstanceShared {
             .field("extensions", extensions)
             .field("flags", flags)
             .field("memory_budget_thresholds", memory_budget_thresholds)
+            .field("command_pool_trim_window", command_pool_trim_window)
             .field("has_nv_optimus", has_nv_optimus)
             .field("android_sdk_version", android_sdk_version)
             .field("instance_api_version", instance_api_version)
@@ -435,6 +438,9 @@ struct DeviceExtensionFunctions {
     external_memory_win32: Option<khr::external_memory_win32::Device>,
     #[cfg_attr(not(windows), allow(dead_code))]
     external_semaphore_win32: Option<khr::external_semaphore_win32::Device>,
+    /// `Some` on devices below Vulkan 1.1, where `vkTrimCommandPool` comes
+    /// from `VK_KHR_maintenance1` (which the adapter requires there).
+    maintenance1: Option<khr::maintenance1::Device>,
 }
 
 struct RayTracingDeviceExtensionFunctions {
@@ -611,8 +617,22 @@ bitflags::bitflags!(
         /// [`Fence`]: super::Fence
         /// [`FencePool`]: super::FencePool
         const DISABLE_TIMELINE_SEMAPHORES = 1 << 4;
+        /// Adreno 5xx drivers mishandle draws with an empty set before a used set.
+        const NONEMPTY_DESCRIPTOR_SET_LAYOUT = 1 << 5;
     }
 );
+
+impl Workarounds {
+    fn empty_set_placeholder(self) -> Option<vk::DescriptorSetLayoutBinding<'static>> {
+        self.contains(Self::NONEMPTY_DESCRIPTOR_SET_LAYOUT)
+            .then(|| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+            })
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct AttachmentKey {
@@ -646,6 +666,7 @@ struct DepthStencilAttachmentKey {
 
 #[derive(Clone, Eq, Default, Hash, PartialEq)]
 struct RenderPassKey {
+    density: bool,
     colors: ArrayVec<Option<ColorAttachmentKey>, { crate::MAX_COLOR_ATTACHMENTS }>,
     depth_stencil: Option<DepthStencilAttachmentKey>,
     sample_count: u32,
@@ -655,6 +676,7 @@ struct RenderPassKey {
 }
 
 struct DeviceShared {
+    density_pipelines: core::sync::atomic::AtomicBool,
     raw: ash::Device,
     family_index: u32,
     queue_flags: vk::QueueFlags,
@@ -692,6 +714,20 @@ struct DeviceShared {
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
     drop_guard: Option<crate::DropGuard>,
+}
+
+impl DeviceShared {
+    /// Return the memory of a command pool's unused command buffers to the
+    /// driver (`vkTrimCommandPool`, core in 1.1, `VK_KHR_maintenance1` before).
+    unsafe fn trim_command_pool(&self, pool: vk::CommandPool) {
+        match &self.extension_fns.maintenance1 {
+            Some(ext) => unsafe { ext.trim_command_pool(pool, vk::CommandPoolTrimFlags::empty()) },
+            None => unsafe {
+                self.raw
+                    .trim_command_pool(pool, vk::CommandPoolTrimFlags::empty())
+            },
+        }
+    }
 }
 
 impl Drop for DeviceShared {
@@ -1021,6 +1057,10 @@ enum PresentTransition {
 
 #[derive(Debug)]
 pub struct Texture {
+    #[cfg(not(target_has_atomic = "64"))]
+    density_image: Mutex<vk::Image>,
+    #[cfg(target_has_atomic = "64")]
+    density_image: core::sync::atomic::AtomicU64,
     raw: vk::Image,
     memory: TextureMemory,
     format: wgt::TextureFormat,
@@ -1037,6 +1077,40 @@ pub struct Texture {
 impl crate::DynTexture for Texture {}
 
 impl Texture {
+    /// Associate an external R8G8_UNORM density image before creating views.
+    ///
+    /// # Safety
+    /// The caller enabled fragmentDensityMapNonSubsampledImages and guarantees
+    /// the image has the compatible extent/layers, remains in
+    /// FRAGMENT_DENSITY_MAP_OPTIMAL_EXT, and outlives all uses of this texture.
+    pub unsafe fn set_fragment_density_image(&self, image: vk::Image) {
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            *self.density_image.lock() = image;
+        }
+        #[cfg(target_has_atomic = "64")]
+        {
+            use ash::vk::Handle;
+            self.density_image
+                .store(image.as_raw(), core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn fragment_density_image(&self) -> vk::Image {
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            *self.density_image.lock()
+        }
+        #[cfg(target_has_atomic = "64")]
+        {
+            use ash::vk::Handle;
+            vk::Image::from_raw(
+                self.density_image
+                    .load(core::sync::atomic::Ordering::Acquire),
+            )
+        }
+    }
+
     /// # Safety
     ///
     /// - The image handle must not be manually destroyed
@@ -1055,6 +1129,7 @@ impl Texture {
 
 #[derive(Debug)]
 pub struct TextureView {
+    density: Option<IdentifiedTextureView>,
     raw_texture: vk::Image,
     raw: vk::ImageView,
     _layers: NonZeroU32,
@@ -1233,7 +1308,7 @@ impl FramebufferKey {
 }
 
 /// A texture view paired with its identity.
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone)]
 struct IdentifiedTextureView {
     raw: vk::ImageView,
     identity: ResourceIdentity<vk::ImageView>,
@@ -1281,6 +1356,10 @@ pub struct CommandEncoder {
     /// These could be in any Vulkan state except "pending".
     discarded: Vec<vk::CommandBuffer>,
 
+    /// Fewest buffers left in `free` at any reset since the last trim.
+    min_unused: usize,
+    resets_since_trim: u32,
+
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.
     rpass_debug_marker_active: bool,
@@ -1295,6 +1374,7 @@ pub struct CommandEncoder {
     counters: Arc<wgt::HalCounters>,
 
     current_pipeline_is_multiview: bool,
+    density_pass: bool,
 }
 
 impl Drop for CommandEncoder {
@@ -1365,6 +1445,7 @@ impl crate::DynShaderModule for ShaderModule {}
 
 #[derive(Debug)]
 pub struct RenderPipeline {
+    density: Option<vk::Pipeline>,
     raw: vk::Pipeline,
     is_multiview: bool,
 }

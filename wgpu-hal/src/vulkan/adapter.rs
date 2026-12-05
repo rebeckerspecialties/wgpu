@@ -2552,6 +2552,11 @@ impl super::Instance {
                 phd_capabilities.properties.vendor_id == db::qualcomm::VENDOR,
             );
             workarounds.set(
+                super::Workarounds::NONEMPTY_DESCRIPTOR_SET_LAYOUT,
+                phd_capabilities.properties.vendor_id == db::qualcomm::VENDOR
+                    && (0x0500_0000..0x0600_0000).contains(&phd_capabilities.properties.device_id),
+            );
+            workarounds.set(
                 super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
                 phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
             );
@@ -2919,6 +2924,14 @@ impl super::Adapter {
         } else {
             None
         };
+        let maintenance1_fn = if self.phd_capabilities.device_api_version < vk::API_VERSION_1_1 {
+            Some(khr::maintenance1::Device::new(
+                &self.instance.raw,
+                &raw_device,
+            ))
+        } else {
+            None
+        };
         let timeline_semaphore_fn = if enabled_extensions.contains(&khr::timeline_semaphore::NAME) {
             Some(super::ExtensionFn::Extension(
                 khr::timeline_semaphore::Device::new(&self.instance.raw, &raw_device),
@@ -3107,6 +3120,13 @@ impl super::Adapter {
                 self.phd_capabilities.properties.vendor_id != crate::auxil::db::qualcomm::VENDOR,
             );
             flags.set(
+                spv::WriterFlags::COPY_MATRIX_PARAMETERS,
+                // Adreno device IDs hold the GPU generation in the top byte.
+                self.phd_capabilities
+                    .is_driver(vk::DriverId::QUALCOMM_PROPRIETARY)
+                    && self.phd_capabilities.properties.device_id >> 24 == 5,
+            );
+            flags.set(
                 spv::WriterFlags::FORCE_POINT_SIZE,
                 //Note: we could technically disable this when we are compiling separate entry points,
                 // and we know exactly that the primitive topology is not `PointList`.
@@ -3235,13 +3255,17 @@ impl super::Adapter {
 
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
+        let placeholder = self.workarounds.empty_set_placeholder();
+        let empty_layout =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(placeholder.as_slice());
         let empty_descriptor_set_layout = unsafe {
             raw_device
-                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(), None)
+                .create_descriptor_set_layout(&empty_layout, None)
                 .map_err(super::map_host_device_oom_err)?
         };
 
         let shared = Arc::new(super::DeviceShared {
+            density_pipelines: Default::default(),
             raw: raw_device,
             family_index,
             queue_flags,
@@ -3252,6 +3276,7 @@ impl super::Adapter {
             physical_device: self.raw,
             enabled_extensions: enabled_extensions.into(),
             extension_fns: super::DeviceExtensionFunctions {
+                maintenance1: maintenance1_fn,
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
