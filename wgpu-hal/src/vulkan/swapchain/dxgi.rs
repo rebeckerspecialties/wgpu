@@ -1131,6 +1131,7 @@ impl Swapchain for DxgiSwapchain {
                 format: self.config.format,
                 copy_size: buffer.texture.copy_size,
                 identity,
+                density_image: Default::default(),
                 // D3D12 interop needs to happen through `COMMON` in D3D12 and `GENERAL` in Vulkan.
                 present_transition: crate::vulkan::PresentTransition::ReleaseToExternal,
             },
