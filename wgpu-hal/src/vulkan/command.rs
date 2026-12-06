@@ -4,7 +4,7 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
+const ALLOCATION_GRANULARITY: u32 = 1;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 /// The layout for `usage`. Identical to [`conv::derive_image_layout`] except that
@@ -299,6 +299,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
+        let unused = self.free.len();
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
@@ -311,6 +312,25 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .raw
                 .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
         };
+        // Keep only what this encoding used, or the encoder holds its busiest
+        // submission's buffers for the life of the device. Mesa only returns
+        // their memory on a trim, not on free. Every buffer was just reset, so
+        // it doesn't matter which `unused` buffers are freed.
+        self.min_unused = self.min_unused.min(unused);
+        self.resets_since_trim += 1;
+        let window = self.device.instance.command_pool_trim_window;
+        if self.resets_since_trim < window.get() {
+            return;
+        }
+        self.resets_since_trim = 0;
+        let unused = mem::replace(&mut self.min_unused, usize::MAX);
+        if unused > 0 {
+            let excess = self.free.split_off(self.free.len() - unused);
+            unsafe {
+                self.device.raw.free_command_buffers(self.raw, &excess);
+                self.device.trim_command_pool(self.raw);
+            }
+        }
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -950,6 +970,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let mut vk_clear_values =
             ArrayVec::<vk::ClearValue, { super::MAX_TOTAL_ATTACHMENTS }>::new();
         let mut rp_key = super::RenderPassKey {
+            density: false,
             colors: ArrayVec::default(),
             depth_stencil: None,
             sample_count: desc.sample_count,
@@ -1017,6 +1038,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
             fb_key.push_view(ds.target.view.identified_raw_view());
         }
 
+        let density = desc.color_attachments.iter().flatten().find_map(|cat| {
+            cat.target
+                .view
+                .density
+                .or_else(|| cat.resolve_target.as_ref().and_then(|at| at.view.density))
+        });
+        if let Some(view) = density {
+            fb_key.push_view(view);
+        }
+        self.density_pass = density.is_some();
+        rp_key.density = self.density_pass;
         let render_area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
@@ -1156,7 +1188,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.device.raw.cmd_bind_pipeline(
                 self.active,
                 vk::PipelineBindPoint::GRAPHICS,
-                pipeline.raw,
+                if self.density_pass {
+                    pipeline.density.expect("density-compatible pipeline")
+                } else {
+                    pipeline.raw
+                },
             )
         };
     }
