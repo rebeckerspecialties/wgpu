@@ -1,4 +1,5 @@
-//! Compare empty submissions with submissions that genuinely need color barriers.
+//! Compare empty submissions with submissions whose command buffers need
+//! barriers between them: each draws to a texture and then copies from it.
 //! Run with `cargo run -p wgpu-benchmark --example submit_transit --release`.
 
 use std::time::Instant;
@@ -27,6 +28,12 @@ fn main() {
         view_formats: &[],
     });
     let view = color.create_view(&Default::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 32,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     for mode in ["empty", "color"] {
         let mut submit_ns: Vec<_> = (0..320)
             .map(|_| {
@@ -46,6 +53,18 @@ fn main() {
                                 })],
                                 ..Default::default()
                             });
+                            enc.copy_texture_to_buffer(
+                                color.as_image_copy(),
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &readback,
+                                    layout: wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(256),
+                                        rows_per_image: None,
+                                    },
+                                },
+                                color.size(),
+                            );
                         }
                         enc.finish()
                     })
