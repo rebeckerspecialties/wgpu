@@ -1295,7 +1295,11 @@ struct FramebufferKey {
 }
 
 impl FramebufferKey {
-    fn new(raw_pass: vk::RenderPass, extent: wgt::Extent3d, views: &[IdentifiedTextureView]) -> Self {
+    fn new(
+        raw_pass: vk::RenderPass,
+        extent: wgt::Extent3d,
+        views: &[IdentifiedTextureView],
+    ) -> Self {
         Self {
             raw_pass,
             attachment_identities: views.iter().map(|view| view.identity).collect(),
