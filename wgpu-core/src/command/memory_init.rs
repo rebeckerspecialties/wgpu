@@ -237,7 +237,7 @@ impl BakedCommands {
         &mut self,
         device_tracker: &mut DeviceTracker,
         snatch_guard: &SnatchGuard<'_>,
-    ) {
+    ) -> Result<(), DeviceError> {
         profiling::scope!("initialize_buffer_memory");
 
         // Gather init ranges for each buffer so we can collapse them.
@@ -281,6 +281,7 @@ impl BakedCommands {
         }
 
         for (buffer, mut ranges) in uninitialized_ranges_per_buffer.into_values() {
+            let encoder = self.encoder.open_transit()?;
             // Collapse touching ranges.
             ranges.sort_by_key(|r| r.start);
             for i in (1..ranges.len()).rev() {
@@ -306,7 +307,7 @@ impl BakedCommands {
                 .expect("attempt to initialize a destroyed buffer");
 
             unsafe {
-                self.encoder.raw.transition_buffers(
+                encoder.transition_buffers(
                     transition
                         .map(|pending| pending.into_hal(&buffer, snatch_guard))
                         .as_slice(),
@@ -330,10 +331,11 @@ impl BakedCommands {
                 );
 
                 unsafe {
-                    self.encoder.raw.clear_buffer(raw_buf, range.clone());
+                    encoder.clear_buffer(raw_buf, range.clone());
                 }
             }
         }
+        Ok(())
     }
 
     /// Initialize textures.
@@ -396,11 +398,12 @@ impl BakedCommands {
 
             // TODO: Could we attempt some range collapsing here?
             for range in ranges.drain(..) {
+                let encoder = self.encoder.open_transit()?;
                 let clear_result = clear_texture(
                     &texture_use.texture,
                     range,
                     None,
-                    self.encoder.raw.as_mut(),
+                    encoder,
                     &mut device_tracker.textures,
                     &device.alignments,
                     device.zero_buffer.as_ref(),
