@@ -3111,6 +3111,107 @@ async fn check_imported_attachment<A: hal::Api>(ctx: &TestingContext) {
         .split_at((size.width * size.height * 4) as usize);
     assert!(left.chunks_exact(4).all(|pixel| pixel == [255, 0, 0, 255]));
     assert!(right.iter().all(|&byte| byte == 0));
+
+    // An import that starts out cleared becomes uninitialized after a discard.
+    let texture = unsafe { import_texture::<A>(ctx, TextureUsages::RENDER_ATTACHMENT, true) };
+    let view = texture.create_view(&Default::default());
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    for store in [StoreOp::Discard, StoreOp::Store] {
+        let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: if store == StoreOp::Discard {
+                        LoadOp::Clear(Color::RED)
+                    } else {
+                        LoadOp::Load
+                    },
+                    store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    let readback = ReadbackBuffers::new(&ctx.device, &texture);
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+    readback.assert_buffer_contents(ctx, &[0; 4 * 4 * 4]).await;
+
+    // An uninitialized import that isn't an attachment is cleared by a copy.
+    let texture = unsafe { import_texture::<A>(ctx, TextureUsages::COPY_DST, false) };
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let readback = ReadbackBuffers::new(&ctx.device, &texture);
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+    readback.assert_buffer_contents(ctx, &[0; 4 * 4 * 4]).await;
+}
+
+/// # Safety
+///
+/// Creates a fresh image on this device with HAL usages matching `usage`.
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_vendor = "apple"
+))]
+unsafe fn import_texture<A: hal::Api>(
+    ctx: &TestingContext,
+    usage: TextureUsages,
+    cleared: bool,
+) -> Texture {
+    use wgpu::hal::Device as _;
+
+    let size = Extent3d {
+        width: 4,
+        height: 4,
+        depth_or_array_layers: 1,
+    };
+    let mut hal_usage = TextureUses::COPY_SRC;
+    if usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+        hal_usage |= TextureUses::COLOR_TARGET;
+    }
+    if usage.contains(TextureUsages::COPY_DST) {
+        hal_usage |= TextureUses::COPY_DST;
+    }
+    unsafe {
+        let raw = ctx
+            .device
+            .as_hal::<A>()
+            .unwrap()
+            .create_texture(&hal::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: hal_usage,
+                memory_flags: hal::MemoryFlags::empty(),
+                view_formats: vec![],
+                texture_binding_view_dimension: None,
+            })
+            .unwrap();
+        ctx.device.create_texture_from_hal::<A>(
+            raw,
+            &TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: usage | TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            TextureUses::UNINITIALIZED,
+            cleared,
+        )
+    }
 }
 
 /// Initializes a texture with sentinel data (0xAB)

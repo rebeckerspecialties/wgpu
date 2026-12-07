@@ -1677,10 +1677,12 @@ impl Device {
 
         let hal_usage =
             conv::map_texture_usage(desc.usage, desc.format.into(), format_features.flags);
-        // An undefined imported attachment needs the same lazy clear as an owned one.
-        let clear_mode = if !cleared
-            && desc.dimension == wgt::TextureDimension::D2
-            && desc.usage.contains(wgt::TextureUsages::RENDER_ATTACHMENT)
+        // Imports can become uninitialized later (e.g. `StoreOp::Discard`), so they
+        // need a clear mode even when they start out cleared.
+        let clear_mode = if hal_usage
+            .contains(wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE)
+            || hal_usage.contains(wgt::TextureUses::COLOR_TARGET)
+                && desc.dimension == wgt::TextureDimension::D2
         {
             match self.create_attachment_clear_mode(hal_texture.as_ref(), desc) {
                 Ok(mode) => mode,
@@ -1689,6 +1691,8 @@ impl Device {
                     return Err(error);
                 }
             }
+        } else if hal_usage.contains(wgt::TextureUses::COPY_DST) {
+            resource::TextureClearMode::BufferCopy
         } else {
             resource::TextureClearMode::None
         };
