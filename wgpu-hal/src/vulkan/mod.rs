@@ -619,6 +619,14 @@ bitflags::bitflags!(
         const DISABLE_TIMELINE_SEMAPHORES = 1 << 4;
         /// Adreno 5xx drivers mishandle draws with an empty set before a used set.
         const NONEMPTY_DESCRIPTOR_SET_LAYOUT = 1 << 5;
+        /// Load both aspects of a depth-stencil attachment if only one of them is
+        /// cleared, and clear that one with `vkCmdClearAttachments` instead.
+        ///
+        /// Qualcomm's proprietary driver for Adreno 5xx GPUs, seen on an Adreno
+        /// 540, mishandles a render pass that clears depth and loads stencil of a
+        /// multisampled `D24_UNORM_S8_UINT` attachment: later per-sample stencil
+        /// writes to the first pixel also land in its other samples.
+        const SPLIT_DEPTH_STENCIL_CLEAR = 1 << 6;
     }
 );
 
