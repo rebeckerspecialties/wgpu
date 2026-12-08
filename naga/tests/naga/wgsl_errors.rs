@@ -1163,6 +1163,41 @@ fn matrix_constructor_inferred() {
 }
 
 #[test]
+fn log_f64() {
+    check(
+        r#"
+            enable wgpu_f64;
+            fn f(x: f64) -> f64 {
+                return log(x);
+            }
+        "#,
+        r#"error: wrong type passed as argument #1 to `log`
+  ┌─ wgsl:3:18
+  │
+3 │             fn f(x: f64) -> f64 {
+  │                  ^ argument #1 has type `f64`
+4 │                 return log(x);
+  │                        ^^^
+  │
+  = note: `log` accepts the following types for argument #1:
+  = note: allowed type: {AbstractFloat}
+  = note: allowed type: f32
+  = note: allowed type: f16
+  = note: allowed type: vec2<{AbstractFloat}>
+  = note: allowed type: vec2<f32>
+  = note: allowed type: vec2<f16>
+  = note: allowed type: vec3<{AbstractFloat}>
+  = note: allowed type: vec3<f32>
+  = note: allowed type: vec3<f16>
+  = note: allowed type: vec4<{AbstractFloat}>
+  = note: allowed type: vec4<f32>
+  = note: allowed type: vec4<f16>
+
+"#,
+    );
+}
+
+#[test]
 fn recursion_depth_expression() {
     check(
         include_str!("deep-expression.wgsl"),
@@ -1428,12 +1463,121 @@ fn no_validation_error(source: &str, caps: naga::valid::Capabilities) {
 }
 
 #[test]
-fn int64_capability() {
-    check_validation! {
-        "var input: u64;",
-        "var input: i64;":
+fn int64_capability_and_enable() {
+    // A zero value expression
+    check_extension_validation! {
+        Capabilities::SHADER_INT64,
+        r#"fn foo() {
+            let a = u64();
+        }
+        "#,
+        r#"error: the `wgpu_int64` enable extension is not enabled
+  ┌─ wgsl:2:21
+  │
+2 │             let a = u64();
+  │                     ^^^ the `wgpu_int64` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int64;` at the top of the shader, before any other items.
+
+"#,
         Err(naga::valid::ValidationError::Type {
-            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability {flag: "SHADER_INT64",..}),
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT64", .. }),
+            ..
+        })
+    }
+
+    // Literals (via constructor)
+    check_extension_validation! {
+        Capabilities::SHADER_INT64,
+        r#"fn foo() {
+            let a = u64(1);
+        }
+        "#,
+        r#"error: the `wgpu_int64` enable extension is not enabled
+  ┌─ wgsl:2:21
+  │
+2 │             let a = u64(1);
+  │                     ^^^ the `wgpu_int64` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int64;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Function {
+            source: naga::valid::FunctionError::Expression {
+                source: naga::valid::ExpressionError::Literal(
+                    naga::valid::LiteralError::Width(
+                        naga::valid::WidthError::MissingCapability { flag: "SHADER_INT64", .. }
+                    )
+                ),
+                ..
+            },
+            ..
+        })
+    }
+
+    // `u64`-typed declarations
+    check_extension_validation! {
+        Capabilities::SHADER_INT64,
+        "var input: u64;",
+        r#"error: the `wgpu_int64` enable extension is not enabled
+  ┌─ wgsl:1:12
+  │
+1 │ var input: u64;
+  │            ^^^ the `wgpu_int64` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int64;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT64", .. }),
+            ..
+        })
+    }
+
+    // `i64`-typed declarations
+    check_extension_validation! {
+        Capabilities::SHADER_INT64,
+        "var input: i64;",
+        r#"error: the `wgpu_int64` enable extension is not enabled
+  ┌─ wgsl:1:12
+  │
+1 │ var input: i64;
+  │            ^^^ the `wgpu_int64` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int64;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Type {
+            source: naga::valid::TypeError::WidthError(naga::valid::WidthError::MissingCapability { flag: "SHADER_INT64", .. }),
+            ..
+        })
+    }
+
+    // Literals with an `li` or `lu` suffix
+    check_extension_validation! {
+        Capabilities::SHADER_INT64,
+        r#"fn foo() {
+            let a = 1lu;
+        }
+        "#,
+        r#"error: the `wgpu_int64` enable extension is not enabled
+  ┌─ wgsl:2:21
+  │
+2 │             let a = 1lu;
+  │                     ^^^ the `wgpu_int64` "Enable Extension" is needed for this functionality, but it is not currently enabled.
+  │
+  = note: You can enable this extension by adding `enable wgpu_int64;` at the top of the shader, before any other items.
+
+"#,
+        Err(naga::valid::ValidationError::Function {
+            source: naga::valid::FunctionError::Expression {
+                source: naga::valid::ExpressionError::Literal(
+                    naga::valid::LiteralError::Width(
+                        naga::valid::WidthError::MissingCapability { flag: "SHADER_INT64", .. }
+                    )
+                ),
+                ..
+            },
             ..
         })
     }
@@ -1803,7 +1947,7 @@ fn invalid_arrays() {
     }
 
     check_validation! {
-        "var<uniform> input: array<u64, 2>;",
+        "enable wgpu_int64; var<uniform> input: array<u64, 2>;",
         "var<uniform> input: array<vec2<u32>, 2>;":
         Err(naga::valid::ValidationError::GlobalVariable {
             source: naga::valid::GlobalVariableError::Alignment(naga::AddressSpace::Uniform,_,_),
@@ -3719,6 +3863,39 @@ var<storage> x : array<u32>;
 }
 
 #[test]
+fn resource_binding_on_non_var() {
+    check(
+        r#"
+@group(0) @binding(0)
+
+struct A {
+}
+"#,
+        r#"error: attributes `@group` and `@binding` are only valid on `var` declarations
+  ┌─ wgsl:2:2
+  │
+2 │ @group(0) @binding(0)
+  │  ^^^^^     ^^^^^^^
+
+"#,
+    );
+
+    check(
+        r#"
+@binding(1) @group(0) @compute @workgroup_size(1)
+fn main() {}
+"#,
+        r#"error: attributes `@group` and `@binding` are only valid on `var` declarations
+  ┌─ wgsl:2:2
+  │
+2 │ @binding(1) @group(0) @compute @workgroup_size(1)
+  │  ^^^^^^^     ^^^^^
+
+"#,
+    );
+}
+
+#[test]
 fn function_param_redefinition_as_param() {
     check(
         "
@@ -4910,7 +5087,7 @@ fn subgroup_capability() {
             &format!("
                 {stage_attr}
                 fn main() {{
-                    _ = subgroupBallot();
+                    _ = subgroupBallot(true);
                 }}
             "),
             Err(naga::valid::ValidationError::EntryPoint {
@@ -4935,7 +5112,7 @@ fn subgroup_capability() {
                 "
                 {stage_attr}
                 fn main() {{
-                    _ = subgroupBallot();
+                    _ = subgroupBallot(true);
                 }}
             "
             ),
@@ -4952,7 +5129,7 @@ fn subgroup_capability() {
             "
                 @vertex
                 fn main() -> @builtin(position) vec4<f32> {{
-                    _ = subgroupBallot();
+                    _ = subgroupBallot(true);
                     return vec4();
                 }}
             ":
@@ -4964,7 +5141,7 @@ fn subgroup_capability() {
         "
             @vertex
             fn main() -> @builtin(position) vec4<f32> {{
-                _ = subgroupBallot();
+                _ = subgroupBallot(true);
                 return vec4();
             }}
         ",
@@ -5053,6 +5230,23 @@ fn subgroup_capability() {
         }}
         ",
         Capabilities::SUBGROUP,
+    );
+}
+
+#[test]
+fn subgroup_ballot_requires_predicate() {
+    check(
+        "@compute @workgroup_size(1)
+        fn main() {
+            _ = subgroupBallot();
+        }",
+        r#"error: wrong number of arguments: expected 1, found 0
+  ┌─ wgsl:3:17
+  │
+3 │             _ = subgroupBallot();
+  │                 ^^^^^^^^^^^^^^ wrong number of arguments
+
+"#,
     );
 }
 
@@ -5324,6 +5518,33 @@ fn max_type_size_array_constructor_with_oversize_type() {
 }
 
 #[test]
+fn array_constructor_element_limit() {
+    for (typed, len, success) in [
+        (true, 2047, true),
+        (false, 2047, true),
+        (true, 2048, false),
+        (false, 2048, false),
+    ] {
+        let ty = if typed {
+            format!("<i32, {len}>")
+        } else {
+            String::new()
+        };
+        let input = format!(
+            "fn f() {{ let a = array{ty}({}); }}",
+            core::iter::repeat_n("0", len)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if success {
+            check_success(&input);
+        } else {
+            check_error_matches(&input, "maximum of 2047 elements");
+        }
+    }
+}
+
+#[test]
 fn max_type_size_concretize_with_oversize_type() {
     // Concretizing an abstract array (here, indexing it with a non-constant
     // index forces concretization to a concrete element type) invokes the
@@ -5373,6 +5594,32 @@ fn enumerant_with_template_parameters() {
 
 ",
     );
+}
+
+/// Regression test: arguments to `rayQuery` builtins that are lowered to statements must be
+/// covered by an `Emit` that comes *before* the statement. Previously,
+/// `rayQueryGenerateIntersection` did not flush the pending `Emit` range, so an argument such as
+/// `s.t` (an `AccessIndex` expression) was only emitted after the statement that used it.
+#[test]
+fn ray_query_statement_arguments_are_emitted_first() {
+    check_validation! {
+        r#"
+            enable wgpu_ray_query;
+
+            struct Candidate {
+                t: f32,
+            }
+
+            fn generate(candidate: Candidate) {
+                var rq: ray_query;
+                while rayQueryProceed(&rq) {
+                    rayQueryGenerateIntersection(&rq, candidate.t);
+                }
+            }
+        "#:
+        Ok(_),
+        Capabilities::RAY_QUERY
+    }
 }
 
 #[test]
@@ -6367,17 +6614,17 @@ fn bitwise_shift_errors() {
     // Const evaluation of `i64` and `u64` is not implemented, https://github.com/gfx-rs/wgpu/issues/8972
 
     // 64-bit runtime by const < bitwidth
-    check_success("fn foo() { var x: u64; var n = x << 63; }");
-    check_success("fn foo() { var x: i64; var n = x << 63; }");
-    check_success("fn foo() { var x: u64; var n = x >> 63; }");
-    check_success("fn foo() { var x: i64; var n = x >> 63; }");
+    check_success("enable wgpu_int64; fn foo() { var x: u64; var n = x << 63; }");
+    check_success("enable wgpu_int64; fn foo() { var x: i64; var n = x << 63; }");
+    check_success("enable wgpu_int64; fn foo() { var x: u64; var n = x >> 63; }");
+    check_success("enable wgpu_int64; fn foo() { var x: i64; var n = x >> 63; }");
 
     // 64-bit runtime by const >= bitwidth
     check_validation! {
-        "fn foo() { var x: u64; var n = x << 64; }",
-        "fn foo() { var x: i64; var n = x << 64; }",
-        "fn foo() { var x: u64; var n = x >> 64; }",
-        "fn foo() { var x: i64; var n = x >> 64; }":
+        "enable wgpu_int64; fn foo() { var x: u64; var n = x << 64; }",
+        "enable wgpu_int64; fn foo() { var x: i64; var n = x << 64; }",
+        "enable wgpu_int64; fn foo() { var x: u64; var n = x >> 64; }",
+        "enable wgpu_int64; fn foo() { var x: i64; var n = x >> 64; }":
         Err(naga::valid::ValidationError::Function {
             source: naga::valid::FunctionError::Expression {
                 source: naga::valid::ExpressionError::ShiftAmountTooLarge { .. },

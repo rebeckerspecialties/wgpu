@@ -23,7 +23,8 @@ const INDEXING_FEATURES: wgt::Features = wgt::Features::TEXTURE_BINDING_ARRAY
 /// Features that need `VK_KHR_ray_tracing_pipeline`, either directly or as a dependency.
 const RAY_TRACING_PIPELINE_FEATURES: wgt::Features =
     wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
-        .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER);
+        .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER)
+        .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT);
 
 /// `VK_EXT_ray_tracing_invocation_reorder`, which provides `SPV_EXT_shader_invocation_reorder`.
 ///
@@ -585,7 +586,12 @@ impl PhysicalDeviceFeatures {
             ray_tracing_pipeline: if enabled_extensions.contains(&khr::ray_tracing_pipeline::NAME) {
                 Some(
                     vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
-                        .ray_tracing_pipeline(true),
+                        .ray_tracing_pipeline(true)
+                        .ray_tracing_pipeline_trace_rays_indirect(
+                            requested_features.contains(
+                                wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
+                            ),
+                        ),
                 )
             } else {
                 None
@@ -1119,6 +1125,13 @@ impl PhysicalDeviceFeatures {
                 features.set(
                     F::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER,
                     reorder.ray_tracing_invocation_reorder != 0,
+                );
+            }
+
+            if let Some(ref ray_tracing_pipeline) = self.ray_tracing_pipeline {
+                features.set(
+                    F::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
+                    ray_tracing_pipeline.ray_tracing_pipeline_trace_rays_indirect != 0,
                 );
             }
         }
@@ -1936,9 +1949,23 @@ impl PhysicalDeviceProperties {
             max_compute_workgroup_size_x: limits.max_compute_work_group_size[0],
             max_compute_workgroup_size_y: limits.max_compute_work_group_size[1],
             max_compute_workgroup_size_z: limits.max_compute_work_group_size[2],
-            max_compute_workgroups_per_dimension: limits.max_compute_work_group_count[0]
-                .min(limits.max_compute_work_group_count[1])
-                .min(limits.max_compute_work_group_count[2]),
+            max_compute_workgroups_per_dimension: {
+                // WebGPU expects this limit to be no larger than the product of the
+                // three workgroup size limits, and expects `limit + 1` to be a value
+                // that `dispatchWorkgroups` can be called with and reject. Some
+                // drivers report `u32::MAX` workgroups per dimension (Arm Mali
+                // `r20p0`, with a size limit of 384 per dimension), which satisfies
+                // neither.
+                let max_workgroup_size_product = limits
+                    .max_compute_work_group_size
+                    .iter()
+                    .fold(1u32, |product, &size| product.saturating_mul(size));
+                limits.max_compute_work_group_count[0]
+                    .min(limits.max_compute_work_group_count[1])
+                    .min(limits.max_compute_work_group_count[2])
+                    .min(max_workgroup_size_product)
+                    .min(u32::MAX - 1)
+            },
             max_immediate_size: limits.max_push_constants_size,
             //
             // NATIVE (Non-WebGPU) LIMITS:
@@ -2256,7 +2283,11 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
-            if capabilities.supports_extension(ext::descriptor_indexing::NAME) {
+            // Descriptor indexing is core in Vulkan 1.2: some drivers (the Android
+            // emulator's gfxstream) no longer list the extension name.
+            if capabilities.device_api_version >= vk::API_VERSION_1_2
+                || capabilities.supports_extension(ext::descriptor_indexing::NAME)
+            {
                 let next = features
                     .descriptor_indexing
                     .insert(vk::PhysicalDeviceDescriptorIndexingFeaturesEXT::default());
@@ -2334,6 +2365,13 @@ impl super::InstanceShared {
                 let next = features
                     .acceleration_structure
                     .insert(vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default());
+                features2 = features2.push_next(next);
+            }
+
+            if capabilities.supports_extension(khr::ray_tracing_pipeline::NAME) {
+                let next = features
+                    .ray_tracing_pipeline
+                    .insert(vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default());
                 features2 = features2.push_next(next);
             }
 
@@ -2625,10 +2663,14 @@ impl super::Instance {
         let private_caps = super::PrivateCapabilities {
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
-            // VeriSilicon's proprietary driver, as on NXP's i.MX 8 SoCs, advertises timeline
-            // semaphores but crashes in `vkQueueSubmit` when wgpu uses them. It reports
-            // `VK_DRIVER_ID_MESA_RADV` as its driver ID, so only the vendor ID identifies it.
+            // Two proprietary drivers advertise timeline semaphores that we can't rely on:
+            // - VeriSilicon's, as on NXP's i.MX 8 SoCs, crashes in `vkQueueSubmit` with them.
+            //   It reports `VK_DRIVER_ID_MESA_RADV` as its driver ID, so only the vendor ID
+            //   identifies it.
+            // - Imagination's, as on TI's AM62P, sometimes returns from `vkWaitSemaphores`
+            //   while `vkGetSemaphoreCounterValue` still reports a lower value.
             timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
+                && !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
                 && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
                 && match phd_features.timeline_semaphore {
                     Some(features) => features.timeline_semaphore == vk::TRUE,
