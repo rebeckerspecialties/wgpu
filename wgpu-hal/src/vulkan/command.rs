@@ -4,7 +4,6 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 /// The layout for `usage`. Identical to [`conv::derive_image_layout`] except that
@@ -168,27 +167,33 @@ impl super::CommandEncoder {
 
     fn make_framebuffer(
         &mut self,
-        key: super::FramebufferKey,
+        raw_pass: vk::RenderPass,
+        extent: wgt::Extent3d,
+        views: &[super::IdentifiedTextureView],
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        let key = super::FramebufferKey::new(raw_pass, extent, views);
         Ok(match self.framebuffers.entry(key) {
-            Entry::Occupied(e) => *e.get(),
+            Entry::Occupied(mut e) => {
+                e.get_mut().idle_resets = 0;
+                e.get().raw
+            }
             Entry::Vacant(e) => {
-                let super::FramebufferKey {
-                    raw_pass,
-                    ref attachment_views,
-                    attachment_identities: _,
-                    extent,
-                } = *e.key();
-
+                let attachments: ArrayVec<_, { super::MAX_TOTAL_ATTACHMENTS }> =
+                    views.iter().map(|view| view.raw).collect();
                 let vk_info = vk::FramebufferCreateInfo::default()
                     .render_pass(raw_pass)
                     .width(extent.width)
                     .height(extent.height)
                     .layers(extent.depth_or_array_layers)
-                    .attachments(attachment_views);
+                    .attachments(&attachments);
 
-                let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
-                *e.insert(raw)
+                let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None) }
+                    .map_err(super::map_host_device_oom_err)?;
+                e.insert(super::CachedFramebuffer {
+                    raw,
+                    idle_resets: 0,
+                });
+                raw
             }
         })
     }
@@ -235,9 +240,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         if self.free.is_empty() {
+            // Allocate one at a time: Adreno 5xx drivers back every allocated
+            // command buffer with kernel memory, even if it is never recorded.
             let vk_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
+                .command_buffer_count(1);
             let cmd_buf_vec = unsafe {
                 self.device
                     .raw
@@ -299,18 +306,45 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
+        let unused = self.free.len();
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
+        // Keep a bounded working set for the next recordings. Keys hold view
+        // lifetime identities, so a recycled `VkImageView` handle can't hit.
+        let mut retained = 0;
+        self.framebuffers.retain(|_, fb| {
+            if fb.retain_after_reset(&mut retained) {
+                true
+            } else {
+                unsafe { self.device.raw.destroy_framebuffer(fb.raw, None) };
+                false
+            }
+        });
         let _ = unsafe {
             self.device
                 .raw
                 .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
         };
+        // Keep only what this encoding used, or the encoder holds its busiest
+        // submission's buffers for the life of the device. Mesa only returns
+        // their memory on a trim, not on free. Every buffer was just reset, so
+        // it doesn't matter which `unused` buffers are freed.
+        self.min_unused = self.min_unused.min(unused);
+        self.resets_since_trim += 1;
+        let window = self.device.instance.command_pool_trim_window;
+        if self.resets_since_trim < window.get() {
+            return;
+        }
+        self.resets_since_trim = 0;
+        let unused = mem::replace(&mut self.min_unused, usize::MAX);
+        if unused > 0 {
+            let excess = self.free.split_off(self.free.len() - unused);
+            unsafe {
+                self.device.raw.free_command_buffers(self.raw, &excess);
+                self.device.trim_command_pool(self.raw);
+            }
+        }
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -949,7 +983,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) -> Result<(), crate::DeviceError> {
         let mut vk_clear_values =
             ArrayVec::<vk::ClearValue, { super::MAX_TOTAL_ATTACHMENTS }>::new();
+        let mut ds_clear_aspects = vk::ImageAspectFlags::empty();
         let mut rp_key = super::RenderPassKey {
+            density: false,
             colors: ArrayVec::default(),
             depth_stencil: None,
             sample_count: desc.sample_count,
@@ -957,12 +993,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             depth_read_only: false,
             stencil_read_only: false,
         };
-        let mut fb_key = super::FramebufferKey {
-            raw_pass: vk::RenderPass::null(),
-            attachment_views: ArrayVec::default(),
-            attachment_identities: ArrayVec::default(),
-            extent: desc.extent,
-        };
+        let mut views = ArrayVec::<_, { super::MAX_TOTAL_ATTACHMENTS }>::new();
 
         for cat in desc.color_attachments {
             if let Some(cat) = cat.as_ref() {
@@ -992,10 +1023,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 };
 
                 rp_key.colors.push(Some(color));
-                fb_key.push_view(color_view);
+                views.push(color_view);
                 if let Some(ref at) = cat.resolve_target {
                     vk_clear_values.push(unsafe { mem::zeroed() });
-                    fb_key.push_view(at.view.identified_raw_view());
+                    views.push(at.view.identified_raw_view());
                 }
             } else {
                 rp_key.colors.push(None);
@@ -1010,13 +1041,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     stencil: ds.clear_value.1,
                 },
             });
+            let (depth_ops, stencil_ops) = if self
+                .device
+                .workarounds
+                .contains(super::Workarounds::SPLIT_DEPTH_STENCIL_CLEAR)
+                && ds.target.view.format.has_depth_aspect()
+                && ds.target.view.format.has_stencil_aspect()
+            {
+                split_depth_stencil_clear(ds.depth_ops, ds.stencil_ops, &mut ds_clear_aspects)
+            } else {
+                (ds.depth_ops, ds.stencil_ops)
+            };
             rp_key.depth_stencil = Some(super::DepthStencilAttachmentKey {
-                base: ds.target.make_attachment_key(ds.depth_ops),
-                stencil_ops: ds.stencil_ops,
+                base: ds.target.make_attachment_key(depth_ops),
+                stencil_ops,
             });
-            fb_key.push_view(ds.target.view.identified_raw_view());
+            views.push(ds.target.view.identified_raw_view());
         }
 
+        let density = desc.color_attachments.iter().flatten().find_map(|cat| {
+            cat.target
+                .view
+                .density
+                .or_else(|| cat.resolve_target.as_ref().and_then(|at| at.view.density))
+        });
+        if let Some(view) = density {
+            views.push(view);
+        }
+        self.density_pass = density.is_some();
+        rp_key.density = self.density_pass;
         let render_area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
@@ -1034,8 +1087,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }];
 
         let raw_pass = self.device.make_render_pass(rp_key).unwrap();
-        fb_key.raw_pass = raw_pass;
-        let raw_framebuffer = self.make_framebuffer(fb_key).unwrap();
+        let raw_framebuffer = self.make_framebuffer(raw_pass, desc.extent, &views)?;
 
         let vk_info = vk::RenderPassBeginInfo::default()
             .render_pass(raw_pass)
@@ -1073,6 +1125,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 vk::SubpassContents::INLINE,
             );
         };
+        if let (false, Some(ds)) = (ds_clear_aspects.is_empty(), &desc.depth_stencil_attachment) {
+            let attachment = vk::ClearAttachment {
+                aspect_mask: ds_clear_aspects,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: ds.clear_value.0,
+                        stencil: ds.clear_value.1,
+                    },
+                },
+            };
+            let rect = vk::ClearRect {
+                rect: render_area,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            unsafe {
+                self.device
+                    .raw
+                    .cmd_clear_attachments(self.active, &[attachment], &[rect])
+            };
+        }
 
         self.bind_point = vk::PipelineBindPoint::GRAPHICS;
 
@@ -1156,7 +1230,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.device.raw.cmd_bind_pipeline(
                 self.active,
                 vk::PipelineBindPoint::GRAPHICS,
-                pipeline.raw,
+                if self.density_pass {
+                    pipeline.density.expect("density-compatible pipeline")
+                } else {
+                    pipeline.raw
+                },
             )
         };
     }
@@ -1651,8 +1729,50 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 }
 
+/// For [`super::Workarounds::SPLIT_DEPTH_STENCIL_CLEAR`]: if one aspect is cleared and
+/// the other isn't, load both and return the aspect to clear inside the pass.
+fn split_depth_stencil_clear(
+    depth_ops: crate::AttachmentOps,
+    stencil_ops: crate::AttachmentOps,
+    clear_aspects: &mut vk::ImageAspectFlags,
+) -> (crate::AttachmentOps, crate::AttachmentOps) {
+    let load_instead = |ops: crate::AttachmentOps| {
+        (ops - crate::AttachmentOps::LOAD_CLEAR) | crate::AttachmentOps::LOAD
+    };
+    let depth_clear = depth_ops.contains(crate::AttachmentOps::LOAD_CLEAR);
+    let stencil_clear = stencil_ops.contains(crate::AttachmentOps::LOAD_CLEAR);
+    match (depth_clear, stencil_clear) {
+        (true, false) => {
+            *clear_aspects = vk::ImageAspectFlags::DEPTH;
+            (load_instead(depth_ops), stencil_ops)
+        }
+        (false, true) => {
+            *clear_aspects = vk::ImageAspectFlags::STENCIL;
+            (depth_ops, load_instead(stencil_ops))
+        }
+        _ => (depth_ops, stencil_ops),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_depth_stencil_clear_loads_both_aspects() {
+        use crate::AttachmentOps as Ops;
+        use ash::vk::ImageAspectFlags as Aspects;
+        let split = |depth, stencil| {
+            let mut aspects = Aspects::empty();
+            let ops = split_depth_stencil_clear(depth, stencil, &mut aspects);
+            (ops, aspects)
+        };
+        let clear = Ops::LOAD_CLEAR | Ops::STORE;
+        let load = Ops::LOAD | Ops::STORE;
+        assert_eq!(split(clear, load), ((load, load), Aspects::DEPTH));
+        assert_eq!(split(load, clear), ((load, load), Aspects::STENCIL));
+        assert_eq!(split(clear, clear), ((clear, clear), Aspects::empty()));
+        assert_eq!(split(load, load), ((load, load), Aspects::empty()));
+    }
+
     use super::*;
 
     #[test]

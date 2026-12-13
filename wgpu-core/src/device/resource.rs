@@ -56,7 +56,10 @@ use crate::{
     resource_log,
     snatch::{SnatchGuard, SnatchLock, Snatchable},
     timestamp_normalization::TIMESTAMP_NORMALIZATION_BUFFER_USES,
-    track::{BindGroupStates, DeviceTracker, TrackerIndexAllocators, UsageScope, UsageScopePool},
+    track::{
+        BindGroupStates, DeviceTracker, TrackerIndexAllocators, TrackerPool, UsageScope,
+        UsageScopePool,
+    },
     validation::{self, check_color_attachment_count},
     weak_vec::WeakVec,
     FastHashMap, LabelHelpers,
@@ -305,6 +308,7 @@ pub struct Device {
     /// This closures were created in [`Buffer::drop`] where we do not run them to prevent locking problems.
     pub(crate) deferred_buffer_map_pending_closures: DeferredBufferMapPendingClosures,
     pub(crate) usage_scopes: UsageScopePool,
+    pub(crate) tracker_pool: TrackerPool,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
     pub(crate) timestamp_normalizer: OnceCell<crate::timestamp_normalization::TimestampNormalizer>,
@@ -363,6 +367,7 @@ const _: () = {
             deferred_destroy,
             deferred_buffer_map_pending_closures,
             usage_scopes,
+            tracker_pool,
             indirect_validation,
             timestamp_normalizer,
             default_external_texture_params_buffer,
@@ -396,6 +401,7 @@ const _: () = {
         _check_bound(deferred_destroy);
         _check_bound(deferred_buffer_map_pending_closures);
         _check_bound(usage_scopes);
+        _check_bound(tracker_pool);
         _check_bound(indirect_validation);
         _check_bound(timestamp_normalizer);
         _check_bound(default_external_texture_params_buffer);
@@ -729,6 +735,7 @@ impl Device {
                 instance_flags,
                 deferred_destroy: Mutex::new(rank::DEVICE_DEFERRED_DESTROY, Vec::new()),
                 usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
+                tracker_pool: TrackerPool::new(),
                 timestamp_normalizer: OnceCell::new(),
                 indirect_validation,
                 deferred_buffer_map_pending_closures: DeferredBufferMapPendingClosures::new(),
@@ -1668,13 +1675,34 @@ impl Device {
             }
         };
 
+        let hal_usage =
+            conv::map_texture_usage(desc.usage, desc.format.into(), format_features.flags);
+        // Imports can become uninitialized later (e.g. `StoreOp::Discard`), so they
+        // need a clear mode even when they start out cleared.
+        let clear_mode = if hal_usage
+            .contains(wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE)
+            || hal_usage.contains(wgt::TextureUses::COLOR_TARGET)
+                && desc.dimension == wgt::TextureDimension::D2
+        {
+            match self.create_attachment_clear_mode(hal_texture.as_ref(), desc) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    unsafe { self.raw().destroy_texture(hal_texture) };
+                    return Err(error);
+                }
+            }
+        } else if hal_usage.contains(wgt::TextureUses::COPY_DST) {
+            resource::TextureClearMode::BufferCopy
+        } else {
+            resource::TextureClearMode::None
+        };
         let texture = Texture::new(
             self,
             resource::TextureInner::Native { raw: hal_texture },
-            conv::map_texture_usage(desc.usage, desc.format.into(), format_features.flags),
+            hal_usage,
             desc,
             format_features,
-            resource::TextureClearMode::None,
+            clear_mode,
             !cleared, // inverted so it marks the tracker properly
             self.resolve_texture_binding_view_dimension(desc),
         );
@@ -2172,6 +2200,38 @@ impl Device {
         }
     }
 
+    fn create_attachment_clear_mode(
+        &self,
+        raw_texture: &dyn hal::DynTexture,
+        desc: &resource::TextureDescriptor,
+    ) -> Result<resource::TextureClearMode, resource::CreateTextureError> {
+        let is_color = !desc.format.is_depth_stencil_format();
+        let usage = if is_color {
+            wgt::TextureUses::COLOR_TARGET
+        } else {
+            wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE
+        };
+        let clear_label = hal_label(
+            Some("(wgpu internal) clear texture view"),
+            self.instance_flags,
+        );
+        let clear_views = resource::ClearViews::new(
+            clear_label,
+            usage,
+            desc.format,
+            desc.mip_level_count,
+            desc.size.depth_or_array_layers,
+            |desc| {
+                unsafe { self.raw().create_texture_view(raw_texture, desc) }
+                    .map_err(|e| self.handle_hal_error(e))
+            },
+        )?;
+        Ok(resource::TextureClearMode::RenderPass {
+            clear_views,
+            is_color,
+        })
+    }
+
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
@@ -2203,35 +2263,7 @@ impl Device {
             || hal_usage.contains(wgt::TextureUses::COLOR_TARGET)
                 && desc.dimension == wgt::TextureDimension::D2
         {
-            let (is_color, usage) = if desc.format.is_depth_stencil_format() {
-                (
-                    false,
-                    wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE,
-                )
-            } else {
-                (true, wgt::TextureUses::COLOR_TARGET)
-            };
-
-            let clear_label = hal_label(
-                Some("(wgpu internal) clear texture view"),
-                self.instance_flags,
-            );
-
-            let clear_views = resource::ClearViews::new(
-                clear_label,
-                usage,
-                desc.format,
-                desc.mip_level_count,
-                desc.size.depth_or_array_layers,
-                |desc| {
-                    unsafe { self.raw().create_texture_view(raw_texture.as_ref(), desc) }
-                        .map_err(|e| self.handle_hal_error(e))
-                },
-            )?;
-            resource::TextureClearMode::RenderPass {
-                clear_views,
-                is_color,
-            }
+            self.create_attachment_clear_mode(raw_texture.as_ref(), desc)?
         } else {
             resource::TextureClearMode::BufferCopy
         };

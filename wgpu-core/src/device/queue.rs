@@ -366,6 +366,23 @@ pub(crate) struct EncoderInFlight {
     _pending_shader_binding_data: Vec<Arc<ray_tracing_pipeline::ShaderBindingData>>,
 }
 
+impl EncoderInFlight {
+    /// Drops the encoder and returns its tracker to the device's [`TrackerPool`].
+    ///
+    /// Call this once the GPU has finished the encoder's submission.
+    ///
+    /// [`TrackerPool`]: track::TrackerPool
+    pub(crate) fn release(mut self) {
+        let device = self.inner.device.clone();
+        let trackers = mem::replace(
+            &mut self.trackers,
+            Tracker::new(wgt::BufferUses::empty(), wgt::TextureUses::empty()),
+        );
+        drop(self);
+        device.tracker_pool.release(trackers);
+    }
+}
+
 /// A private command encoder for writes made directly on the device
 /// or queue.
 ///
@@ -644,7 +661,10 @@ impl PendingWrites {
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
                 },
-                trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
+                // Taken from the pool because `EncoderInFlight::release` returns it there.
+                trackers: device
+                    .tracker_pool
+                    .acquire(device.ordered_buffer_usages, device.ordered_texture_usages),
                 temp_resources: mem::take(&mut self.temp_resources),
                 _indirect_draw_validation_resources: crate::indirect_validation::DrawResources::new(
                     device.clone(),
@@ -1780,15 +1800,12 @@ impl Queue {
                         break 'error Err(e.into());
                     }
 
-                    // execute resource transitions
-                    if let Err(e) = baked.encoder.open_pass(hal_label(
-                        Some("(wgpu internal) Transit"),
-                        self.device.instance_flags,
-                    )) {
+                    // Initialize resources and transition only when there is work for a transit buffer.
+                    if let Err(e) =
+                        baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
+                    {
                         break 'error Err(e.into());
                     }
-
-                    baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard);
 
                     let depth_slice_discards = match baked.initialize_texture_memory(
                         &mut trackers,
@@ -1796,6 +1813,7 @@ impl Queue {
                         &submission.snatch_guard,
                     ) {
                         Ok(discards) => discards,
+                        Err(ClearError::Device(e)) => break 'error Err(e.into()),
                         Err(e) => {
                             break 'error Err(QueueSubmitError::CommandEncoder(
                                 CommandEncoderError::Clear(e),
@@ -1805,15 +1823,19 @@ impl Queue {
 
                     //Note: stateless trackers are not merged:
                     // device already knows these resources exist.
-                    CommandEncoder::insert_barriers_from_device_tracker(
-                        baked.encoder.raw.as_mut(),
+                    if let Err(e) = CommandEncoder::insert_barriers_from_device_tracker(
+                        &mut baked.encoder,
                         &mut trackers,
                         &baked.trackers,
                         &submission.snatch_guard,
-                    );
-
-                    if let Err(e) = baked.encoder.close_and_push_front() {
+                    ) {
                         break 'error Err(e.into());
+                    }
+
+                    if baked.encoder.is_open {
+                        if let Err(e) = baked.encoder.close_and_push_front() {
+                            break 'error Err(e.into());
+                        }
                     }
 
                     if !depth_slice_discards.is_empty() || !used_surface_textures.is_empty() {
