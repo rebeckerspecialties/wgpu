@@ -2267,17 +2267,17 @@ impl crate::Device for super::Device {
                 let mut stream = stream_desc.to_stream();
                 unsafe {
                     profiling::scope!("ID3D12Device2::CreatePipelineState");
-                    stream.create_pipeline_state(&device).map_err(|err| {
-                        crate::PipelineError::Linkage(shader_stages, err.to_string())
-                    })?
+                    stream
+                        .create_pipeline_state(&device)
+                        .into_pipeline_result("CreatePipelineState", shader_stages)?
                 }
             } else {
                 unsafe {
                     // Safety: `stream_desc` entirely outlives the `desc`.
                     let desc = stream_desc.to_graphics_pipeline_descriptor();
-                    self.raw.CreateGraphicsPipelineState(&desc).map_err(|err| {
-                        crate::PipelineError::Linkage(shader_stages, err.to_string())
-                    })?
+                    self.raw
+                        .CreateGraphicsPipelineState(&desc)
+                        .into_pipeline_result("CreateGraphicsPipelineState", shader_stages)?
                 }
             };
 
@@ -2332,9 +2332,8 @@ impl crate::Device for super::Device {
             }
         };
 
-        let raw: Direct3D12::ID3D12PipelineState = pair.map_err(|err| {
-            crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE, err.to_string())
-        })?;
+        let raw: Direct3D12::ID3D12PipelineState =
+            pair.into_pipeline_result("CreateComputePipelineState", wgt::ShaderStages::COMPUTE)?;
 
         if let Some(label) = desc.label {
             raw.set_name(label)?;
@@ -2473,78 +2472,7 @@ impl crate::Device for super::Device {
         value: crate::FenceValue,
         timeout: Option<Duration>,
     ) -> Result<bool, crate::DeviceError> {
-        let timeout = timeout.unwrap_or(Duration::MAX);
-
-        // We first check if the fence has already reached the value we're waiting for.
-        let mut fence_value = unsafe { fence.raw.GetCompletedValue() };
-        if fence_value >= value {
-            return Ok(true);
-        }
-
-        let event = Event::create(false, false)?;
-
-        unsafe { fence.raw.SetEventOnCompletion(value, event.0) }
-            .into_device_result("Set event")?;
-
-        let start_time = Instant::now();
-
-        // We need to loop to get correct behavior when timeouts are involved.
-        //
-        // wait(0):
-        //   - We set the event from the fence value 0.
-        //   - WaitForSingleObject times out, we return false.
-        //
-        // wait(1):
-        //   - We set the event from the fence value 1.
-        //   - WaitForSingleObject returns. However we do not know if the fence value is 0 or 1,
-        //     just that _something_ triggered the event. We check the fence value, and if it is
-        //     1, we return true. Otherwise, we loop and wait again.
-        loop {
-            let elapsed = start_time.elapsed();
-
-            // We need to explicitly use checked_sub. Overflow with duration panics, and if the
-            // timing works out just right, we can get a negative remaining wait duration.
-            //
-            // This happens when a previous iteration WaitForSingleObject succeeded with a previous fence value,
-            // right before the timeout would have been hit.
-            let remaining_wait_duration = match timeout.checked_sub(elapsed) {
-                Some(remaining) => remaining,
-                None => {
-                    log::trace!("Timeout elapsed in between waits!");
-                    break Ok(false);
-                }
-            };
-
-            log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
-
-            match unsafe {
-                Threading::WaitForSingleObject(
-                    event.0,
-                    remaining_wait_duration.as_millis().min(u32::MAX as u128) as u32,
-                )
-            } {
-                Foundation::WAIT_OBJECT_0 => {}
-                Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => {
-                    log::error!("Wait failed!");
-                    break Err(crate::DeviceError::Lost);
-                }
-                Foundation::WAIT_TIMEOUT => {
-                    log::trace!("Wait timed out!");
-                    break Ok(false);
-                }
-                other => {
-                    log::error!("Unexpected wait status: 0x{other:?}");
-                    break Err(crate::DeviceError::Lost);
-                }
-            };
-
-            fence_value = unsafe { fence.raw.GetCompletedValue() };
-            log::trace!("Wait complete! Fence actual value: {fence_value}");
-
-            if fence_value >= value {
-                break Ok(true);
-            }
-        }
+        unsafe { wait_raw_fence(&fence.raw, value, timeout) }
     }
 
     unsafe fn start_graphics_debugger_capture(&self) -> bool {
@@ -2758,7 +2686,11 @@ impl crate::Device for super::Device {
         let temp = Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC {
             Transform: instance.transform,
             _bitfield1: (instance.custom_data & MAX_U24) | (u32::from(instance.mask) << 24),
-            _bitfield2: (instance.pipeline_intersection_data_offset & MAX_U24),
+            _bitfield2: (instance.pipeline_intersection_data_offset & MAX_U24)
+                | (conv::map_acceleration_structure_instance_flags(&instance.flags)
+                    .0
+                    .cast_unsigned()
+                    << 24),
             AccelerationStructure: instance.blas_address,
         };
 
@@ -2796,5 +2728,84 @@ impl crate::Device for super::Device {
         }
 
         Ok(())
+    }
+}
+
+/// Block until `raw` reaches `value`, or `timeout` elapses.
+unsafe fn wait_raw_fence(
+    raw: &Direct3D12::ID3D12Fence,
+    value: crate::FenceValue,
+    timeout: Option<Duration>,
+) -> Result<bool, crate::DeviceError> {
+    let timeout = timeout.unwrap_or(Duration::MAX);
+
+    // We first check if the fence has already reached the value we're waiting for.
+    let mut fence_value = unsafe { raw.GetCompletedValue() };
+    if fence_value >= value {
+        return Ok(true);
+    }
+
+    let event = Event::create(false, false)?;
+
+    unsafe { raw.SetEventOnCompletion(value, event.0) }.into_device_result("Set event")?;
+
+    let start_time = Instant::now();
+
+    // We need to loop to get correct behavior when timeouts are involved.
+    //
+    // wait(0):
+    //   - We set the event from the fence value 0.
+    //   - WaitForSingleObject times out, we return false.
+    //
+    // wait(1):
+    //   - We set the event from the fence value 1.
+    //   - WaitForSingleObject returns. However we do not know if the fence value is 0 or 1,
+    //     just that _something_ triggered the event. We check the fence value, and if it is
+    //     1, we return true. Otherwise, we loop and wait again.
+    loop {
+        let elapsed = start_time.elapsed();
+
+        // We need to explicitly use checked_sub. Overflow with duration panics, and if the
+        // timing works out just right, we can get a negative remaining wait duration.
+        //
+        // This happens when a previous iteration WaitForSingleObject succeeded with a previous fence value,
+        // right before the timeout would have been hit.
+        let remaining_wait_duration = match timeout.checked_sub(elapsed) {
+            Some(remaining) => remaining,
+            None => {
+                log::trace!("Timeout elapsed in between waits!");
+                break Ok(false);
+            }
+        };
+
+        log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
+
+        match unsafe {
+            Threading::WaitForSingleObject(
+                event.0,
+                remaining_wait_duration.as_millis().min(u32::MAX as u128) as u32,
+            )
+        } {
+            Foundation::WAIT_OBJECT_0 => {}
+            Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => {
+                log::error!("Wait failed!");
+                break Err(crate::DeviceError::Lost);
+            }
+            Foundation::WAIT_TIMEOUT => {
+                log::trace!("Wait timed out!");
+                break Ok(false);
+            }
+            other => {
+                log::error!("Unexpected wait status: 0x{other:?}");
+                break Err(crate::DeviceError::Lost);
+            }
+        };
+
+        fence_value = unsafe { raw.GetCompletedValue() };
+        log::trace!("Wait complete! Fence actual value: {fence_value}");
+
+        if fence_value >= value {
+            break Ok(true);
+        }
     }
 }
