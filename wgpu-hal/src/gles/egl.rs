@@ -765,6 +765,10 @@ static_assertions::assert_impl_all!(Instance: Send, Sync);
 impl crate::Instance for Instance {
     type A = super::Api;
 
+    fn creation_flags(&self) -> wgt::InstanceFlags {
+        self.flags
+    }
+
     unsafe fn init(desc: &crate::InstanceDescriptor<'_>) -> Result<Self, crate::InstanceError> {
         use raw_window_handle::RawDisplayHandle as Rdh;
 
@@ -1059,6 +1063,7 @@ impl crate::Instance for Instance {
     unsafe fn enumerate_adapters(
         &self,
         _surface_hint: Option<&Surface>,
+        _options: Option<&super::GlAdapterOptions>,
     ) -> Vec<crate::ExposedAdapter<super::Api>> {
         let inner = self.inner.lock();
         inner.egl.make_current();
